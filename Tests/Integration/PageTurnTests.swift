@@ -307,10 +307,18 @@ import WebKit
             XCTAssertTrue(try savedChapter().hasSuffix(chapter))
             XCTAssertEqual(saves.count, index + 1)
         }
+        let firstTap = Task { await session.turn(forward: true) }
+        let startingDeadline = ContinuousClock.now + .seconds(3)
+        while !container.isTurningPage && ContinuousClock.now < startingDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(container.isTurningPage)
         await session.turn(forward: true)
-        XCTAssertTrue(try savedChapter().hasSuffix("second.xhtml"))
+        await firstTap.value
+        try await settle()
+        XCTAssertTrue(try savedChapter().hasSuffix("image.xhtml"))
         let turnedPosition = try XCTUnwrap(store.book(book.id)?.position)
-        XCTAssertEqual(saves.count, 4)
+        XCTAssertEqual(saves.count, 5)
         await session.close()
         window.isHidden = true
 
@@ -323,7 +331,7 @@ import WebKit
         let reopenedContent = try XCTUnwrap(reopened.container.children.first?.view)
         let reopenedWeb = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: reopenedContent, viewport: reopened.container.view))
         let reopenedHref = try await reopenedWeb.evaluateJavaScript("window.readium.link.href") as? String
-        XCTAssertTrue(reopenedHref?.hasSuffix("second.xhtml") == true)
+        XCTAssertTrue(reopenedHref?.hasSuffix("image.xhtml") == true)
         XCTAssertEqual(store.book(book.id)?.position, turnedPosition)
         await reopened.close()
     }

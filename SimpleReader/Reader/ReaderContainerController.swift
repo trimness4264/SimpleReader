@@ -37,6 +37,7 @@ private final class ReaderContainerView: UIView {
 
     let surface: ReadiumPageTurnSurface?
     var navigationStarted = false
+    var pendingButtonDirection: Bool?
     private(set) var phase = Phase.active
     private var preview: UIView?
     private weak var animatedContent: UIView?
@@ -254,8 +255,22 @@ private final class ReaderContainerView: UIView {
 
     /// Buttons and gestures share the same begin, completion, and cancellation ownership.
     func turnPage(towardLeft: Bool) async {
-        guard let turn = beginTurn(isGesture: false) else { return }
+        if let turn = activeTurn, turn.surface != nil, finishingTurn === turn, isCurrent(turn) {
+            turn.pendingButtonDirection = towardLeft
+            return
+        }
+        guard let turn = beginButtonTurn() else { return }
+        await performButtonTurn(towardLeft: towardLeft, turn: turn)
+    }
+
+    private func beginButtonTurn() -> PageTurnTransition? {
+        guard let turn = beginTurn(isGesture: false) else { return nil }
         finishingTurn = turn
+        return turn
+    }
+
+    private func performButtonTurn(towardLeft: Bool, turn: PageTurnTransition) async {
+        guard isCurrent(turn) else { return }
         if let surface = turn.surface {
             surface.beginDrag()
             surface.updateDrag(towardLeft: towardLeft, distance: 0)
@@ -341,7 +356,15 @@ private final class ReaderContainerView: UIView {
         guard isCurrent(turn) else { return }
         // Do not unlock native pans until the settled position has been captured.
         await pageTurnDelegate?.pageTurnDidFinish(outcome)
+        guard isCurrent(turn) else { return }
+        let pendingDirection = turn.pendingButtonDirection
         endTurn(turn, cancelled: false)
+        if case .restoreOrigin = outcome { return }
+        guard let pendingDirection, let surface = turn.surface, pageTurnSurface === surface,
+              let next = beginButtonTurn() else { return }
+        Task { [weak self] in
+            await self?.performButtonTurn(towardLeft: pendingDirection, turn: next)
+        }
     }
 
     func updatePageTurn(translation: CGPoint) {
