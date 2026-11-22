@@ -227,7 +227,6 @@ import WebKit
     func testEPUBPageCurlReversesAndCancelsBeforeCommittingAcrossChapters() async throws {
         try XCTSkipIf(UIAccessibility.isReduceMotionEnabled, "This regression inspects the interactive curl.")
         let store = try library()
-        try store.updateReaderSettings { $0.pageTurnStyle = .curl }
         let readium = ReadiumService()
         let book = try await BookImportService(store: store, readium: readium).importBook(from: epubFile())
         let session = ReaderSession(bookID: book.id, store: store, readium: readium,
@@ -261,25 +260,37 @@ import WebKit
             XCTAssertNil(session.error)
         }
 
-        XCTAssertTrue(container.beginPageTurn(translation: drag(-0.4)))
-        container.updatePageTurn(translation: drag(-0.4))
-        let curl = try XCTUnwrap(container.view.subviews.compactMap { $0 as? PageCurlView }.first)
         let content = try XCTUnwrap(container.children.first?.view)
-        func revealedChapter() async throws -> String {
+        let originWeb = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view))
+        func webViews(in view: UIView) -> [WKWebView] {
+            if let web = view as? WKWebView { return [web] }
+            return view.subviews.flatMap { webViews(in: $0) }
+        }
+        let neighbors = webViews(in: content).filter { $0 !== originWeb }.map { ($0.scrollView, $0.scrollView.alpha) }
+        let curl: PageCurlView
+        do {
+            // Withhold the preloaded chapter until after the finger has moved.
+            for (scroll, _) in neighbors { scroll.alpha = 0 }
+            defer { for (scroll, alpha) in neighbors { scroll.alpha = alpha } }
+            XCTAssertTrue(container.beginPageTurn(translation: drag(-0.4)))
+            container.updatePageTurn(translation: drag(-0.4))
+            curl = try XCTUnwrap(container.view.subviews.compactMap { $0 as? PageCurlView }.first)
+            XCTAssertEqual(curl.progress, 0.4, accuracy: 0.01)
+        }
+
+        func waitForRevealedChapter(_ suffix: String) async throws {
             let deadline = ContinuousClock.now + .seconds(3)
-            while curl.progress == 0 && ContinuousClock.now < deadline {
+            while ContinuousClock.now < deadline {
+                if let web = ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view),
+                   let href = try? await web.evaluateJavaScript("window.readium.link.href") as? String,
+                   href.hasSuffix(suffix) { return }
                 try await Task.sleep(for: .milliseconds(16))
             }
-            XCTAssertGreaterThan(curl.progress, 0)
-            let webView = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view))
-            let href = try await webView.evaluateJavaScript("window.readium.link.href")
-            return try XCTUnwrap(href as? String)
+            XCTFail("The drag did not reveal \(suffix)")
         }
-        let nextChapter = try await revealedChapter()
-        XCTAssertTrue(nextChapter.hasSuffix("image.xhtml"))
+        try await waitForRevealedChapter("image.xhtml")
         container.updatePageTurn(translation: drag(0.4))
-        let previousChapter = try await revealedChapter()
-        XCTAssertTrue(previousChapter.hasSuffix("first.xhtml"))
+        try await waitForRevealedChapter("first.xhtml")
         XCTAssertEqual(store.book(book.id)?.position, origin)
         container.finishPageTurn(translation: drag(0.17), velocity: CGPoint(x: -450, y: 0))
         try await settle()
@@ -296,7 +307,25 @@ import WebKit
             XCTAssertTrue(try savedChapter().hasSuffix(chapter))
             XCTAssertEqual(saves.count, index + 1)
         }
+        await session.turn(forward: true)
+        XCTAssertTrue(try savedChapter().hasSuffix("second.xhtml"))
+        let turnedPosition = try XCTUnwrap(store.book(book.id)?.position)
+        XCTAssertEqual(saves.count, 4)
         await session.close()
+        window.isHidden = true
+
+        let reopened = ReaderSession(bookID: book.id, store: store, readium: readium,
+            sync: SyncCoordinator(store: store, http: HTTPClient()))
+        let reopenedWindow = present(reopened.container)
+        defer { reopenedWindow.isHidden = true }
+        await reopened.load()
+        XCTAssertTrue(reopened.ready, reopened.error ?? "Reader not ready")
+        let reopenedContent = try XCTUnwrap(reopened.container.children.first?.view)
+        let reopenedWeb = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: reopenedContent, viewport: reopened.container.view))
+        let reopenedHref = try await reopenedWeb.evaluateJavaScript("window.readium.link.href") as? String
+        XCTAssertTrue(reopenedHref?.hasSuffix("second.xhtml") == true)
+        XCTAssertEqual(store.book(book.id)?.position, turnedPosition)
+        await reopened.close()
     }
 
     func testPDFTwoPageLayoutKeepsTheSelectedPageAtTheReadableTop() async throws {

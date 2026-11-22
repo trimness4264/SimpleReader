@@ -132,7 +132,7 @@ private struct BookReaderPreferencesView: View {
     var body: some View {
         NavigationStack {
             ReaderPreferencesView(settings: session.readerSettings, supportsScrolling: session.supportsScrolling,
-                showsPageTurnStyle: session.bookFormat == .epub, update: session.saveReaderSettings)
+                update: session.saveReaderSettings)
         }
     }
 }

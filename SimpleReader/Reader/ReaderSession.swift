@@ -102,7 +102,6 @@ import ReadiumShared
         }.store(in: &libraryUpdates)
         store.$settings.map(\.reader).removeDuplicates().sink { [weak self] settings in
             self?.readerSettings = settings
-            self?.container.pageTurnStyle = settings.pageTurnStyle
         }.store(in: &libraryUpdates)
     }
     func toggleControls() {
@@ -192,11 +191,9 @@ import ReadiumShared
     }
 
     func saveReaderSettings(_ change: (inout ReaderSettings) -> Void) throws {
-        var previous = store.settings.reader
+        let previous = store.settings.reader
         try store.updateReaderSettings(change)
-        let updated = store.settings.reader
-        previous.pageTurnStyle = updated.pageTurnStyle
-        if previous != updated { updatePreferences() }
+        if previous != store.settings.reader { updatePreferences() }
     }
 
     func updatePreferences() {

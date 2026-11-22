@@ -15,18 +15,6 @@ enum PageTurnOutcome {
     func pageTurnWasCancelled(needsRestoration: Bool)
 }
 
-@MainActor func animatePageTurnFrames(duration: TimeInterval, isCurrent: @MainActor () -> Bool,
-                                     update: (CGFloat) -> Void) async {
-    let start = CACurrentMediaTime()
-    while isCurrent() {
-        let progress = UIAccessibility.isReduceMotionEnabled ? 1 : min(1, (CACurrentMediaTime() - start) / duration)
-        update(CGFloat(1 - pow(1 - progress, 3)))
-        if progress >= 1 { return }
-        do { try await Task.sleep(for: .milliseconds(16)) }
-        catch { return }
-    }
-}
-
 private final class ReaderContainerView: UIView {
     var onSizeWillChange: (() -> Void)?
 
@@ -47,31 +35,30 @@ private final class ReaderContainerView: UIView {
 @MainActor private final class PageTurnTransition {
     enum Phase { case active, cleaningUp, finished }
 
-    private struct Preview {
-        let snapshot: UIView
-        let content: UIView
-    }
-
     let surface: ReadiumPageTurnSurface?
-    let style: PageTurnStyle
     var navigationStarted = false
     private(set) var phase = Phase.active
-    private var preview: Preview?
+    private var preview: UIView?
+    private weak var animatedContent: UIView?
     private var curl: PageCurlView?
     private var animator: UIViewPropertyAnimator?
 
-    init(surface: ReadiumPageTurnSurface?, style: PageTurnStyle) {
+    init(surface: ReadiumPageTurnSurface?) {
         self.surface = surface
-        self.style = surface == nil ? .slide : style
     }
 
-    func capturePreview(of content: UIView?, in viewport: UIView) -> Bool {
-        guard phase == .active, let content, let snapshot = content.snapshotView(afterScreenUpdates: false) else { return false }
+    func capturePreview(of content: UIView?, in viewport: UIView, below curl: PageCurlView? = nil) -> Bool {
+        guard phase == .active, let content,
+              let snapshot = content.snapshotView(afterScreenUpdates: curl != nil) else { return false }
         snapshot.frame = content.convert(content.bounds, to: viewport)
         snapshot.isUserInteractionEnabled = true
         guard phase == .active else { return false }
-        preview = Preview(snapshot: snapshot, content: content)
-        viewport.addSubview(snapshot)
+        preview = snapshot
+        if let curl {
+            viewport.insertSubview(snapshot, belowSubview: curl)
+        } else {
+            viewport.addSubview(snapshot)
+        }
         if phase != .active {
             snapshot.removeFromSuperview()
             return false
@@ -79,37 +66,52 @@ private final class ReaderContainerView: UIView {
         return true
     }
 
-    func animate(in viewport: UIView, content: UIView?, direction: CGFloat, animate: Bool, isCurrent: @MainActor () -> Bool,
+    func animate(in viewport: UIView, content: UIView?, towardLeft: Bool, velocity: CGFloat,
+                 isCurrent: @escaping @MainActor () -> Bool,
                  navigate: @MainActor () async -> Bool) async -> Bool {
         defer { clearPreview() }
-        if !animate || preview != nil { return await navigate() }
         guard !UIAccessibility.isReduceMotionEnabled, viewport.window != nil, viewport.bounds.width > 0 else { return await navigate() }
-        if style == .curl, let content, let curl = PageCurlView.capture(content, in: viewport) {
-            self.curl = curl
-            guard await navigate(), isCurrent() else { return false }
-            await animatePageTurnFrames(duration: 0.28, isCurrent: isCurrent) { fraction in
-                curl.show(fraction, towardLeft: direction > 0)
+        if let surface {
+            let dragCurl = surface.dragCurl
+            guard let curl = dragCurl ?? content.flatMap({ PageCurlView.capture($0, in: viewport) }) else {
+                return await navigate()
             }
-            return isCurrent()
+            self.curl = curl
+            // Keep some paper over a chapter that is still loading. Remove the cover as soon as its content is ready.
+            let target = preview != nil ? 1 : curl.progress + (curl.holdsPaper ? (1 - curl.progress) * 0.65 : 0)
+            async let previewSettled: Void = curl.settle(to: target, towardLeft: towardLeft, velocity: velocity, isCurrent: isCurrent)
+            let moved = await navigate()
+            if moved, isCurrent() {
+                preview?.removeFromSuperview()
+                preview = nil
+                curl.holdsPaper = false
+            }
+            await previewSettled
+            guard isCurrent() else { return false }
+            if moved || dragCurl != nil {
+                await curl.settle(to: moved ? 1 : 0, towardLeft: towardLeft, velocity: velocity, isCurrent: isCurrent)
+            }
+            return moved && isCurrent()
         }
-        guard capturePreview(of: content, in: viewport), let preview else { return await navigate() }
+        guard let content, capturePreview(of: content, in: viewport), let preview else { return await navigate() }
         let size = viewport.bounds.size
 
-        // Animate only the views after Readium finishes its non-animated navigation.
+        // PDF button navigation animates after PDFKit has moved.
         let moved = await navigate()
-        guard moved, isCurrent(), preview.content.superview === viewport,
+        guard moved, isCurrent(), content.superview === viewport,
               viewport.window != nil, viewport.bounds.size == size else { return false }
         viewport.layoutIfNeeded()
         guard isCurrent() else { return false }
 
-        let offset = CGAffineTransform(translationX: direction * size.width, y: 0)
-        preview.content.transform = offset
+        let offset = CGAffineTransform(translationX: towardLeft ? size.width : -size.width, y: 0)
+        animatedContent = content
+        content.transform = offset
         let timing = UICubicTimingParameters(controlPoint1: CGPoint(x: 0.22, y: 1), controlPoint2: CGPoint(x: 0.36, y: 1))
         let animator = UIViewPropertyAnimator(duration: 0.28, timingParameters: timing)
         self.animator = animator
         animator.addAnimations {
-            preview.content.transform = .identity
-            preview.snapshot.transform = offset.inverted()
+            content.transform = .identity
+            preview.transform = offset.inverted()
         }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             animator.addCompletion { _ in continuation.resume() }
@@ -137,8 +139,9 @@ private final class ReaderContainerView: UIView {
             animator?.stopAnimation(false)
             animator?.finishAnimation(at: .current)
         }
-        preview?.snapshot.removeFromSuperview()
-        preview?.content.transform = .identity
+        preview?.removeFromSuperview()
+        animatedContent?.transform = .identity
+        animatedContent = nil
     }
 }
 
@@ -150,9 +153,6 @@ private final class ReaderContainerView: UIView {
     private var transitioning = false
     private var activeTurn: PageTurnTransition?
     private var pageTurnSurface: ReadiumPageTurnSurface?
-    var pageTurnStyle: PageTurnStyle = .slide {
-        didSet { if oldValue != pageTurnStyle { cancelPageTransition() } }
-    }
     var onLayout: ((CGSize, UIUserInterfaceIdiom) -> Void)?
     var onLayoutWillChange: (() -> Void)?
     var onLayoutDidChange: (() -> Void)?
@@ -207,16 +207,16 @@ private final class ReaderContainerView: UIView {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard gestureRecognizer === pageTurnPan, pageTurnSurface?.allowsDrag(style: pageTurnStyle) != false,
+        guard gestureRecognizer === pageTurnPan, pageTurnSurface?.allowsDrag() != false,
               pageTurnDelegate?.canBeginPageTurn(isGesture: true) == true else { return false }
         pageTurnSurface?.registerNativePans(requiringToFail: pageTurnPan)
         return true
     }
 
     func beginPageTurn(translation: CGPoint) -> Bool {
-        guard abs(translation.x) > abs(translation.y), pageTurnSurface?.allowsDrag(style: pageTurnStyle) != false,
+        guard abs(translation.x) > abs(translation.y), pageTurnSurface?.allowsDrag() != false,
               let turn = beginTurn(isGesture: true) else { return false }
-        turn.surface?.beginDrag(style: turn.style)
+        turn.surface?.beginDrag()
         return true
     }
 
@@ -242,42 +242,54 @@ private final class ReaderContainerView: UIView {
         let projected = translation.x + velocity.x * 0.12
         let crossedThreshold = abs(projected) >= max(32, view.bounds.width * 0.2)
         let quickSwipe = abs(translation.x) >= 8 && abs(velocity.x) >= 450
-            && (turn.style == .slide || translation.x * velocity.x > 0)
+            && translation.x * velocity.x > 0
         let commit = translation.x * projected > 0 && (crossedThreshold || quickSwipe)
         updatePageTurn(translation: translation)
         guard isCurrent(turn) else { return }
         finishingTurn = turn
         Task { [weak self] in
-            guard let self, self.isCurrent(turn) else { return }
-            let completion: ReadiumPageTurnSurface.Completion
-            if let surface = turn.surface {
-                completion = await surface.finishDrag(commit: commit, towardLeft: translation.x < 0, velocity: velocity.x, isCurrent: {
-                    self.isCurrent(turn)
-                }, capturePreview: {
-                    _ = turn.capturePreview(of: self.children.first?.view, in: self.view)
-                })
-            } else {
-                completion = commit ? .navigate(animate: true) : .complete(committed: false)
-            }
-            guard self.isCurrent(turn) else { return }
-            switch completion {
-            case .navigate(let animate):
-                await self.performPageTurn(towardLeft: projected < 0, turn: turn, animate: animate)
-            case .complete(let committed):
-                await self.completePageTurn(committed ? .settled : .unchanged, turn: turn)
-            }
+            await self?.settlePageTurn(turn, commit: commit, towardLeft: translation.x < 0, velocity: velocity.x, isGesture: true)
         }
     }
 
     /// Buttons and gestures share the same begin, completion, and cancellation ownership.
     func turnPage(towardLeft: Bool) async {
         guard let turn = beginTurn(isGesture: false) else { return }
-        await performPageTurn(towardLeft: towardLeft, turn: turn)
+        finishingTurn = turn
+        if let surface = turn.surface {
+            surface.beginDrag()
+            surface.updateDrag(towardLeft: towardLeft, distance: 0)
+        }
+        await settlePageTurn(turn, commit: true, towardLeft: towardLeft, velocity: 0, isGesture: false)
+    }
+
+    private func settlePageTurn(_ turn: PageTurnTransition, commit: Bool, towardLeft: Bool, velocity: CGFloat,
+                                isGesture: Bool) async {
+        guard isCurrent(turn) else { return }
+        let completion: ReadiumPageTurnSurface.Completion
+        if let surface = turn.surface {
+            completion = await surface.finishDrag(commit: commit, towardLeft: towardLeft, velocity: velocity, isCurrent: {
+                self.isCurrent(turn)
+            }, capturePreview: { curl in
+                turn.capturePreview(of: self.readerContentView, in: self.view, below: curl)
+            })
+        } else {
+            completion = commit ? .navigate : .complete(committed: false)
+        }
+        guard isCurrent(turn) else { return }
+        switch completion {
+        case .navigate:
+            await performPageTurn(towardLeft: towardLeft, turn: turn, velocity: velocity)
+        case .complete(false) where !isGesture:
+            await performPageTurn(towardLeft: towardLeft, turn: turn, velocity: velocity)
+        case .complete(let committed):
+            await completePageTurn(committed ? .settled : .unchanged, turn: turn)
+        }
     }
 
     private func beginTurn(isGesture: Bool) -> PageTurnTransition? {
         guard activeTurn == nil, pageTurnDelegate?.canBeginPageTurn(isGesture: isGesture) == true else { return nil }
-        let turn = PageTurnTransition(surface: pageTurnSurface, style: pageTurnStyle)
+        let turn = PageTurnTransition(surface: pageTurnSurface)
         activeTurn = turn
         pageTurnDelegate?.pageTurnWillBegin()
         return isCurrent(turn) ? turn : nil
@@ -287,11 +299,11 @@ private final class ReaderContainerView: UIView {
         activeTurn === turn && turn.phase == .active
     }
 
-    private func performPageTurn(towardLeft: Bool, turn: PageTurnTransition, animate: Bool = true) async {
+    private func performPageTurn(towardLeft: Bool, turn: PageTurnTransition, velocity: CGFloat = 0) async {
         guard isCurrent(turn) else { return }
         finishingTurn = turn
         var failure: Error?
-        let moved = await turn.animate(in: view, content: readerContentView, direction: towardLeft ? 1 : -1, animate: animate,
+        let moved = await turn.animate(in: view, content: readerContentView, towardLeft: towardLeft, velocity: velocity,
             isCurrent: { self.isCurrent(turn) }) {
             do {
                 guard self.isCurrent(turn) else { return false }
@@ -334,7 +346,7 @@ private final class ReaderContainerView: UIView {
 
     func updatePageTurn(translation: CGPoint) {
         guard let turn = activeTurn, isCurrent(turn) else { return }
-        turn.surface?.updateDrag(translation: translation)
+        turn.surface?.updateDrag(towardLeft: translation.x == 0 ? nil : translation.x < 0, distance: abs(translation.x))
     }
 
     func cancelPageTransition() {
