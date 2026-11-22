@@ -157,23 +157,30 @@ import UIKit
         guard origin != target, isCurrent() else { return }
         let distance = abs(target - origin) * bounds.width
         let duration = min(0.28, max(0.10, distance / max(abs(velocity), 1500)))
-        await PageCurlAnimation(duration: duration, isCurrent: isCurrent) { fraction in
-            self.show(origin + (target - origin) * fraction, towardLeft: towardLeft)
+        let start = CACurrentMediaTime()
+        await PageCurlAnimation(isCurrent: isCurrent) { link in
+            let fraction = UIAccessibility.isReduceMotionEnabled ? 1 : min(1, (link.targetTimestamp - start) / duration)
+            self.show(origin + (target - origin) * (1 - pow(1 - fraction, 3)), towardLeft: towardLeft)
+            return fraction >= 1
+        }.run()
+    }
+
+    func waitForRestoredFrame(isCurrent: @escaping @MainActor () -> Bool) async {
+        let restoredAt = CACurrentMediaTime()
+        await PageCurlAnimation(isCurrent: isCurrent) { link in
+            link.timestamp >= restoredAt
         }.run()
     }
 }
 
 @MainActor private final class PageCurlAnimation {
-    private let start = CACurrentMediaTime()
-    private let duration: TimeInterval
     private let isCurrent: @MainActor () -> Bool
-    private let update: @MainActor (CGFloat) -> Void
+    private let isFinished: @MainActor (CADisplayLink) -> Bool
     private var continuation: CheckedContinuation<Void, Never>?
 
-    init(duration: TimeInterval, isCurrent: @escaping @MainActor () -> Bool, update: @escaping @MainActor (CGFloat) -> Void) {
-        self.duration = duration
+    init(isCurrent: @escaping @MainActor () -> Bool, isFinished: @escaping @MainActor (CADisplayLink) -> Bool) {
         self.isCurrent = isCurrent
-        self.update = update
+        self.isFinished = isFinished
     }
 
     func run() async {
@@ -185,11 +192,7 @@ import UIKit
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        if isCurrent() {
-            let fraction = UIAccessibility.isReduceMotionEnabled ? 1 : min(1, (link.targetTimestamp - start) / duration)
-            update(1 - pow(1 - fraction, 3))
-            if fraction < 1 { return }
-        }
+        if isCurrent(), !isFinished(link) { return }
         link.invalidate()
         continuation?.resume()
         continuation = nil

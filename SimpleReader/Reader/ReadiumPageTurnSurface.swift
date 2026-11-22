@@ -3,6 +3,8 @@ import WebKit
 
 /// Keeps Readium's native scroll hierarchy and drag preview out of the reader container.
 @MainActor final class ReadiumPageTurnSurface {
+    private static let previewSlop: CGFloat = 16
+
     enum Completion {
         case navigate
         case complete(committed: Bool)
@@ -13,7 +15,8 @@ import WebKit
         let pageOrigin: CGPoint
         let chapterScroll: UIScrollView?
         let chapterOrigin: CGPoint
-        let curl: PageCurlView?
+        var curl: PageCurlView?
+        var attemptedCapture = false
         var scroll: UIScrollView?
         var destination: CGPoint
         var crossesChapter = false
@@ -68,13 +71,13 @@ import WebKit
             ancestor = parent.superview
         }
         let origin = web.scrollView.contentOffset
-        let curl = UIAccessibility.isReduceMotionEnabled ? nil : PageCurlView.capture(content, in: viewport)
         drag = Drag(webView: web, pageOrigin: origin, chapterScroll: chapter,
-            chapterOrigin: chapter?.contentOffset ?? .zero, curl: curl, destination: origin)
+            chapterOrigin: chapter?.contentOffset ?? .zero, destination: origin)
     }
 
-    func updateDrag(towardLeft: Bool?, distance: CGFloat) {
+    func updateDrag(towardLeft requestedDirection: Bool?, distance: CGFloat, committing: Bool = false) {
         guard var drag else { return }
+        let towardLeft = committing || distance > Self.previewSlop ? requestedDirection : nil
         let changedDirection = drag.towardLeft != towardLeft
         if changedDirection {
             // Reset the previous destination before revealing the other side.
@@ -107,16 +110,22 @@ import WebKit
         } else {
             drag.scroll = nil
         }
-        let showsCurl = drag.curl != nil && !UIAccessibility.isReduceMotionEnabled
+        let reducesMotion = UIAccessibility.isReduceMotionEnabled
+        let hasDestination = drag.scroll != nil || drag.crossesChapter
+        if hasDestination, !reducesMotion, !drag.attemptedCapture, let content, let viewport {
+            // Keep the live page on screen until the finger actually starts turning it.
+            drag.attemptedCapture = true
+            drag.curl = PageCurlView.capture(content, in: viewport)
+        }
         if let curl = drag.curl {
-            if showsCurl {
+            if !reducesMotion {
                 // Reveal a ready page once. A cold chapter can load behind paper while the curl follows the finger.
                 curl.holdsPaper = drag.crossesChapter && drag.scroll == nil
                 if let scroll = drag.scroll, scroll.contentOffset != drag.destination {
                     scroll.contentOffset = drag.destination
                 }
-                let width = max(1, curl.bounds.width)
-                let progress = drag.scroll == nil && !drag.crossesChapter ? 0 : min(distance / width, 1)
+                let width = max(1, curl.bounds.width - Self.previewSlop)
+                let progress = hasDestination ? min(max(0, distance - Self.previewSlop) / width, 1) : 0
                 if curl.progress != progress || changedDirection { curl.show(progress, towardLeft: towardLeft == true) }
             } else {
                 restoreOffsets(drag)
@@ -125,7 +134,7 @@ import WebKit
             }
         }
         self.drag = drag
-        watchChapterPreview(showsCurl && drag.crossesChapter)
+        watchChapterPreview(!committing && !reducesMotion && drag.curl != nil && drag.crossesChapter)
     }
 
     private func watchChapterPreview(_ enabled: Bool) {
@@ -146,7 +155,7 @@ import WebKit
         }
     }
 
-    func finishDrag(commit: Bool, towardLeft: Bool, velocity: CGFloat, isCurrent: @escaping @MainActor () -> Bool,
+    func finishDrag(commit: Bool, towardLeft: Bool, distance: CGFloat, velocity: CGFloat, isCurrent: @escaping @MainActor () -> Bool,
                     capturePreview: (PageCurlView) -> Bool) async -> Completion {
         watchChapterPreview(false)
         guard let drag else { return commit ? .navigate : .complete(committed: false) }
@@ -163,8 +172,19 @@ import WebKit
             await curl?.settle(to: 1, towardLeft: towardLeft, velocity: velocity, isCurrent: isCurrent)
             return .complete(committed: isCurrent())
         }
-        await curl?.settle(to: 0, towardLeft: towardLeft, velocity: velocity, isCurrent: isCurrent)
-        if isCurrent() { restoreOffsets(drag) }
+        let previewDirection = drag.towardLeft ?? towardLeft
+        if let curl, distance > Self.previewSlop, curl.progress * curl.bounds.width > Self.previewSlop {
+            // Only retract an established fold. A brief nudge should end when the finger lifts.
+            await curl.settle(to: 0, towardLeft: previewDirection, velocity: velocity, isCurrent: isCurrent)
+        }
+        guard isCurrent() else { return .complete(committed: false) }
+        if let curl {
+            curl.show(0, towardLeft: previewDirection)
+            curl.holdsPaper = false
+        }
+        restoreOffsets(drag)
+        // Leave the restored page covered until its scroll offsets have reached a displayed frame.
+        await curl?.waitForRestoredFrame(isCurrent: isCurrent)
         return .complete(committed: false)
     }
 

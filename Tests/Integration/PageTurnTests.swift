@@ -126,6 +126,24 @@ import WebKit
         await session.load()
         XCTAssertTrue(session.ready, session.error ?? "Reader not ready")
         let initial = try XCTUnwrap(store.book(book.id)?.position)
+        let container = session.container
+        let content = try XCTUnwrap(container.children.first?.view)
+        let origin = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view))
+        let originOffset = origin.scrollView.contentOffset
+        let shortDrag = CGPoint(x: -14, y: 0)
+        XCTAssertTrue(container.beginPageTurn(translation: shortDrag))
+        container.updatePageTurn(translation: shortDrag)
+        XCTAssertFalse(container.view.subviews.contains { $0 is PageCurlView && !$0.isHidden })
+        XCTAssertTrue(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view) === origin)
+        XCTAssertEqual(origin.scrollView.contentOffset, originOffset)
+        // The touch can end beyond the preview slop without delivering another drag update.
+        container.finishPageTurn(translation: CGPoint(x: -26, y: 0))
+        XCTAssertFalse(container.view.subviews.contains { $0 is PageCurlView && !$0.isHidden })
+        let deadline = ContinuousClock.now + .seconds(3)
+        while container.isTurningPage && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(container.isTurningPage)
 
         XCTAssertTrue(session.container.beginPageTurn(translation: CGPoint(x: -30, y: 0)))
         XCTAssertFalse(session.container.beginPageTurn(translation: CGPoint(x: -30, y: 0)))
@@ -275,7 +293,8 @@ import WebKit
             XCTAssertTrue(container.beginPageTurn(translation: drag(-0.4)))
             container.updatePageTurn(translation: drag(-0.4))
             curl = try XCTUnwrap(container.view.subviews.compactMap { $0 as? PageCurlView }.first)
-            XCTAssertEqual(curl.progress, 0.4, accuracy: 0.01)
+            let expectedProgress = (abs(drag(-0.4).x) - 16) / (curl.bounds.width - 16)
+            XCTAssertEqual(curl.progress, expectedProgress, accuracy: 0.01)
         }
 
         func waitForRevealedChapter(_ suffix: String) async throws {
@@ -295,11 +314,12 @@ import WebKit
         container.finishPageTurn(translation: drag(0.17), velocity: CGPoint(x: -450, y: 0))
         try await settle()
         XCTAssertNil(curl.superview)
+        XCTAssertTrue(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view) === originWeb)
         XCTAssertEqual(store.book(book.id)?.position, origin)
         XCTAssertTrue(saves.isEmpty)
 
         for (index, direction) in [1.0, -1.0, 1.0].enumerated() {
-            let translation = drag(direction * 0.2)
+            let translation = index == 0 ? CGPoint(x: direction * 12, y: 0) : drag(direction * 0.2)
             XCTAssertTrue(container.beginPageTurn(translation: translation))
             container.finishPageTurn(translation: translation, velocity: CGPoint(x: direction * 900, y: 0))
             try await settle()

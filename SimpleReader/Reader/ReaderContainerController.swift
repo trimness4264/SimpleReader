@@ -232,24 +232,33 @@ private final class ReaderContainerView: UIView {
         case .ended:
             finishPageTurn(translation: gesture.translation(in: view), velocity: gesture.velocity(in: view))
         case .cancelled, .failed:
-            if let turn = activeTurn, finishingTurn !== turn { cancelPageTransition() }
+            finishGesture(commit: false, translation: .zero, velocity: .zero)
         default:
             break
         }
     }
 
     func finishPageTurn(translation: CGPoint, velocity: CGPoint = .zero) {
-        guard let turn = activeTurn, isCurrent(turn), finishingTurn !== turn else { return }
         let projected = translation.x + velocity.x * 0.12
         let crossedThreshold = abs(projected) >= max(32, view.bounds.width * 0.2)
         let quickSwipe = abs(translation.x) >= 8 && abs(velocity.x) >= 450
             && translation.x * velocity.x > 0
         let commit = translation.x * projected > 0 && (crossedThreshold || quickSwipe)
-        updatePageTurn(translation: translation)
+        finishGesture(commit: commit, translation: translation, velocity: velocity)
+    }
+
+    private func finishGesture(commit: Bool, translation: CGPoint, velocity: CGPoint) {
+        guard let turn = activeTurn, isCurrent(turn), finishingTurn !== turn else { return }
+        let towardLeft = translation.x < 0
+        let distance = abs(translation.x)
+        if commit {
+            turn.surface?.updateDrag(towardLeft: towardLeft, distance: distance, committing: true)
+        }
         guard isCurrent(turn) else { return }
         finishingTurn = turn
         Task { [weak self] in
-            await self?.settlePageTurn(turn, commit: commit, towardLeft: translation.x < 0, velocity: velocity.x, isGesture: true)
+            await self?.settlePageTurn(turn, commit: commit, towardLeft: towardLeft, distance: distance,
+                                      velocity: velocity.x, isGesture: true)
         }
     }
 
@@ -273,17 +282,17 @@ private final class ReaderContainerView: UIView {
         guard isCurrent(turn) else { return }
         if let surface = turn.surface {
             surface.beginDrag()
-            surface.updateDrag(towardLeft: towardLeft, distance: 0)
+            surface.updateDrag(towardLeft: towardLeft, distance: 0, committing: true)
         }
-        await settlePageTurn(turn, commit: true, towardLeft: towardLeft, velocity: 0, isGesture: false)
+        await settlePageTurn(turn, commit: true, towardLeft: towardLeft, distance: 0, velocity: 0, isGesture: false)
     }
 
-    private func settlePageTurn(_ turn: PageTurnTransition, commit: Bool, towardLeft: Bool, velocity: CGFloat,
+    private func settlePageTurn(_ turn: PageTurnTransition, commit: Bool, towardLeft: Bool, distance: CGFloat, velocity: CGFloat,
                                 isGesture: Bool) async {
         guard isCurrent(turn) else { return }
         let completion: ReadiumPageTurnSurface.Completion
         if let surface = turn.surface {
-            completion = await surface.finishDrag(commit: commit, towardLeft: towardLeft, velocity: velocity, isCurrent: {
+            completion = await surface.finishDrag(commit: commit, towardLeft: towardLeft, distance: distance, velocity: velocity, isCurrent: {
                 self.isCurrent(turn)
             }, capturePreview: { curl in
                 turn.capturePreview(of: self.readerContentView, in: self.view, below: curl)
@@ -368,7 +377,7 @@ private final class ReaderContainerView: UIView {
     }
 
     func updatePageTurn(translation: CGPoint) {
-        guard let turn = activeTurn, isCurrent(turn) else { return }
+        guard let turn = activeTurn, isCurrent(turn), finishingTurn !== turn else { return }
         turn.surface?.updateDrag(towardLeft: translation.x == 0 ? nil : translation.x < 0, distance: abs(translation.x))
     }
 
