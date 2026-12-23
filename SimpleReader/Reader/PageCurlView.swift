@@ -22,19 +22,22 @@ import UIKit
     static func capture(_ content: UIView, in viewport: UIView) -> PageCurlView? {
         let frame = content.convert(content.bounds, to: viewport)
         guard viewport.window != nil, frame.width > 0, frame.height > 0 else { return nil }
-        let paper = content.backgroundColor ?? UIColor.systemBackground
+        let paper = (content.backgroundColor ?? UIColor.systemBackground).resolvedColor(with: content.traitCollection)
         let format = UIGraphicsImageRendererFormat()
         format.scale = min(viewport.traitCollection.displayScale, 2)
         format.opaque = true
-        var captured = false
-        let image = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
-            let rect = CGRect(origin: .zero, size: frame.size)
-            context.cgContext.setFillColor(paper.resolvedColor(with: content.traitCollection).cgColor)
-            context.cgContext.fill(rect)
-            captured = content.drawHierarchy(in: rect, afterScreenUpdates: false)
+        let rect = CGRect(origin: .zero, size: frame.size)
+        func render(afterScreenUpdates: Bool) -> CGImage? {
+            var captured = false
+            let image = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
+                context.cgContext.setFillColor(paper.cgColor)
+                context.cgContext.fill(rect)
+                captured = content.drawHierarchy(in: rect, afterScreenUpdates: afterScreenUpdates)
+            }
+            return captured ? image.cgImage : nil
         }
-        guard captured, let bitmap = image.cgImage else { return nil }
-        let curl = PageCurlView(frame: frame, bitmap: bitmap, paper: paper.resolvedColor(with: content.traitCollection),
+        guard let bitmap = render(afterScreenUpdates: false) ?? render(afterScreenUpdates: true) else { return nil }
+        let curl = PageCurlView(frame: frame, bitmap: bitmap, paper: paper,
             displayScale: viewport.traitCollection.displayScale)
         viewport.addSubview(curl)
         return curl

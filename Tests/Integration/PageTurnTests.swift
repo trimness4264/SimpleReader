@@ -129,6 +129,16 @@ import WebKit
         let container = session.container
         let content = try XCTUnwrap(container.children.first?.view)
         let origin = try XCTUnwrap(ReadiumPageTurnSurface.presentedWebView(in: content, viewport: container.view))
+        XCTAssertFalse(container.beginPageTurn(translation: CGPoint(x: 0, y: 30)))
+        XCTAssertFalse(container.beginPageTurn(translation: CGPoint(x: -10, y: 30)))
+        XCTAssertTrue(container.beginPageTurn(translation: CGPoint(x: -24, y: 28)))
+        func scrollViews(in view: UIView) -> [UIScrollView] {
+            ((view as? UIScrollView).map { [$0] } ?? []) + view.subviews.flatMap { scrollViews(in: $0) }
+        }
+        let scrolls = scrollViews(in: content)
+        XCTAssertFalse(scrolls.isEmpty)
+        XCTAssertTrue(scrolls.allSatisfy { !$0.panGestureRecognizer.isEnabled })
+        container.cancelPageTransition()
         let originOffset = origin.scrollView.contentOffset
         let shortDrag = CGPoint(x: -14, y: 0)
         XCTAssertTrue(container.beginPageTurn(translation: shortDrag))

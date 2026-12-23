@@ -26,10 +26,9 @@ import WebKit
 
     private weak var content: UIView?
     private weak var viewport: UIView?
-    private let isFixedLayout: Bool
+    let isFixedLayout: Bool
     private var drag: Drag?
     private var chapterPreviewTask: Task<Void, Never>?
-    private let registeredPans = NSHashTable<UIPanGestureRecognizer>.weakObjects()
     var dragCurl: PageCurlView? { drag?.curl }
 
     init(content: UIView, viewport: UIView, isFixedLayout: Bool) {
@@ -41,29 +40,32 @@ import WebKit
     func allowsDrag() -> Bool {
         guard isFixedLayout else { return true }
         guard let content, let viewport,
-              let scroll = Self.presentedWebView(in: content, viewport: viewport)?.scrollView else { return false }
+              let scroll = Self.visibleWebView(in: content, viewport: viewport)?.scrollView else { return false }
         return scroll.zoomScale <= scroll.minimumZoomScale * 1.01
     }
 
-    func registerNativePans(requiringToFail gesture: UIPanGestureRecognizer) {
+    func updateNativePans() {
         guard let content else { return }
-        registerPans(in: content, requiringToFail: gesture)
+        syncNativePans(in: content)
     }
 
-    private func registerPans(in content: UIView, requiringToFail gesture: UIPanGestureRecognizer) {
-        if let scroll = content as? UIScrollView {
-            let pan = scroll.panGestureRecognizer
-            if !registeredPans.contains(pan) {
-                registeredPans.add(pan)
-                pan.require(toFail: gesture)
+    private func syncNativePans(in view: UIView) {
+        if let web = view as? WKWebView {
+            if !isFixedLayout, web.scrollView.panGestureRecognizer.isEnabled {
+                web.scrollView.panGestureRecognizer.isEnabled = false
             }
+            return
         }
-        for child in content.subviews { registerPans(in: child, requiringToFail: gesture) }
+        if let scroll = view as? UIScrollView, scroll.panGestureRecognizer.isEnabled {
+            scroll.panGestureRecognizer.isEnabled = false
+        }
+        for child in view.subviews { syncNativePans(in: child) }
     }
 
     func beginDrag() {
+        updateNativePans()
         guard let content, let viewport,
-              let web = Self.presentedWebView(in: content, viewport: viewport) else { return }
+              let web = Self.visibleWebView(in: content, viewport: viewport) else { return }
         var ancestor = web.superview
         var chapter: UIScrollView?
         while let parent = ancestor, parent !== viewport {
@@ -112,7 +114,7 @@ import WebKit
         }
         let reducesMotion = UIAccessibility.isReduceMotionEnabled
         let hasDestination = drag.scroll != nil || drag.crossesChapter
-        if hasDestination, !reducesMotion, !drag.attemptedCapture, let content, let viewport {
+        if hasDestination, !reducesMotion, drag.curl == nil, (!drag.attemptedCapture || committing), let content, let viewport {
             // Keep the live page on screen until the finger actually starts turning it.
             drag.attemptedCapture = true
             drag.curl = PageCurlView.capture(content, in: viewport)
@@ -228,10 +230,14 @@ import WebKit
     }
 
     static func presentedWebView(in content: UIView, viewport: UIView) -> WKWebView? {
+        visibleWebView(in: content, viewport: viewport, requireLoaded: true)
+    }
+
+    private static func visibleWebView(in content: UIView, viewport: UIView, requireLoaded: Bool = false) -> WKWebView? {
         findWebView(in: content) { web in
             let visible = web.convert(web.bounds, to: viewport).intersection(viewport.bounds)
             return visible.width > viewport.bounds.width / 2 && visible.height > viewport.bounds.height / 2
-                && web.scrollView.alpha > 0.99 && !web.isLoading
+                && web.scrollView.alpha > 0.99 && (!requireLoaded || !web.isLoading)
         }
     }
 

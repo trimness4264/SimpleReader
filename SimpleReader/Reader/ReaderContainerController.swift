@@ -208,21 +208,24 @@ private final class ReaderContainerView: UIView {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard gestureRecognizer === pageTurnPan, pageTurnSurface?.allowsDrag() != false,
+        guard gestureRecognizer === pageTurnPan else { return false }
+        pageTurnSurface?.updateNativePans()
+        guard pageTurnSurface?.allowsDrag() != false,
               pageTurnDelegate?.canBeginPageTurn(isGesture: true) == true else { return false }
-        pageTurnSurface?.registerNativePans(requiringToFail: pageTurnPan)
         return true
     }
 
     func beginPageTurn(translation: CGPoint) -> Bool {
-        guard abs(translation.x) > abs(translation.y), pageTurnSurface?.allowsDrag() != false,
+        guard abs(translation.x) >= abs(translation.y) * 0.75, abs(translation.x) > 0,
+              pageTurnSurface?.allowsDrag() != false,
               let turn = beginTurn(isGesture: true) else { return false }
         turn.surface?.beginDrag()
         return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        false
+        gestureRecognizer === pageTurnPan && pageTurnSurface?.isFixedLayout == true
+            && otherGestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer.view is UIScrollView
     }
 
     @objc func handlePageTurn(_ gesture: UIPanGestureRecognizer) {
@@ -477,6 +480,7 @@ private final class ReaderContainerView: UIView {
         view.addSubview(child.view)
         child.didMove(toParent: self)
         view.setNeedsLayout(); view.layoutIfNeeded()
+        pageTurnSurface?.updateNativePans()
         if appeared { child.endAppearanceTransition() }
     }
 }
