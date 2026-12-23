@@ -20,15 +20,17 @@ Simple Reader 是面向 iOS/iPadOS 17+ 的 EPUB/PDF 阅读器，界面使用 Swi
 # 验证入口
 
 - `swift test` 运行 `Tests/Logic` 中的宿主端逻辑测试；其覆盖范围受 `Package.swift` 的源文件列表限制。
-- `Tests/Integration` 包含导入、下载、翻页和阅读位置的 iOS 测试。按项目约定使用 vphone 调试；`python3 Scripts/test_vphone.py [机器名]` 构建并在 vphone 上运行 XCTest，默认机器名为 `iphone-16`。脚本使用 `xcodebuild` 构建测试包，并可能安装 go-ios。
-- 如果 XCTest 所需的 `testmanagerd` 服务缺失，测试脚本会尝试挂载开发者磁盘映像，再确认服务可用。挂载失败时查看该次运行目录中的 `image.log`。
+- `Tests/Integration` 包含导入、下载、翻页和阅读位置的 iOS 测试。**所有 iOS 测试与真机验证必须始终使用 vphone（`vphone-launchpad-cli` / `vphone-cli`），禁止使用 Xcode Simulator（`iphonesimulator`、`simctl` 或 `platform=iOS Simulator` destination）。**
+- 使用 `python3 Scripts/test_vphone.py [机器名] [xcodebuild 参数...]` 构建并在 vphone 上运行 XCTest，默认机器名为 `iphone-16`（例如指定单个用例可追加 `-only-testing:SimpleReaderTests/BookImportTests`）。脚本采用 vphone 3.3+ 的 USB/IP 方案：先以 `xcodebuild build-for-testing` 构建并对产物做 ad-hoc 重签，再通过 `vphone-launchpad-cli exec vm usbip` + `usbip-macos` 将运行中的虚拟机挂载为 USB 设备，最后执行 `xcodebuild test-without-building -destination "platform=iOS,id=<UDID>"`。
+- 运行 vphone XCTest 前提：Launchpad 与虚拟机 Core Bundle 均为 3.3+（且已执行 `--update-environment`）；虚拟机为 `standard` preset 并已在系统设置中开启开发者模式；首次使用需在 Launchpad 点击一次「Connect to This Mac」以安装 `usbip` 客户端并完成配对信任；连接期间保持宿主机 Mac 解锁。
 - `Scripts/build_unsigned_ipa.sh` 生成未签名 IPA；它调用 `xcodebuild` 归档。`docs/` 中的架构调研是历史分析，具体实现以当前代码为准。
 
-## vphone 启动故障
+## vphone 启动与连接故障
 
 1. Codex 沙箱无法访问 Launchpad 控制套接字时，以 `require_escalated` 重跑 `vphone-launchpad-cli status` 和启动命令。
 2. 如果 `vphone-launchpad-cli vm log <机器名>` 显示 `AMFI blocked vphone-vm`，用 `vphone-launchpad-cli vm list` 确认该机器的 `bundle` 版本，再以沙箱外权限运行 `vphone-launchpad-cli bundle verify <版本>`。Launchpad 会通过宿主 helper 重新校验该版本，并在需要时按签名授权 `vphone-vm`。
 3. 重新运行 `vphone-launchpad-cli vm start <机器名> --headless --wait`。看到 `vphoned answered` 后再跑 XCTest。如果仍报 AMFI 拦截，把启动日志交给宿主机所有者处理。
+4. 若 `devicectl` 未发现已挂载设备或提示未配对：先确认 Mac 未锁屏，再运行 `xcrun devicectl manage pair --device <UDID>` 并在虚拟机中点「信任」；异常排查可查看 `.build/vphone-results/run-*/usbip.log` 与 `~/Library/Logs/vphone-launchpad/<机器名>-usb.log`。
 
 ## Agent skills
 
